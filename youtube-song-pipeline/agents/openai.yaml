@@ -1,0 +1,4 @@
+interface:
+  display_name: "YouTube Song Pipeline"
+  short_description: "Download a song, split vocals/accompaniment, or prepare for 簡譜 transcription"
+  default_prompt: "Use $youtube-song-pipeline with this YouTube URL. Ask me whether to download only, download and split vocals/accompaniment, or also prepare for 簡譜 transcription."
