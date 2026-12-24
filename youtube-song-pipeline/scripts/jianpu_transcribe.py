@@ -396,6 +396,52 @@ def quantize_notes(notes: list[dict], bpm: float, first_beat: float,
     return merged
 
 
+def clean_quantized(quantized: list[dict], whisper_words: list[dict] | None,
+                    bpm: float, first_beat: float, shift: int,
+                    subdivision: int) -> tuple[list[dict], dict]:
+    """Drop likely transcription fragments from quantized notes.
+
+    Two conservative rules, both reported in the returned stats:
+    - intro junk: notes that end well before the first Whisper word
+      (separation bleed / accompaniment pickup, not singing);
+    - isolated one-grid-unit notes jumping far from both neighbours
+      with no Whisper syllable onset nearby (pitch-tracking glitches).
+    Real ornaments that carry a syllable are kept.
+    """
+    grid = 60.0 / bpm / subdivision
+    def start_sec(n): return first_beat + (n["start_units"] + shift) * grid
+    def end_sec(n): return first_beat + (n["end_units"] + shift) * grid
+    stats = {"intro_dropped": 0, "fragment_dropped": 0}
+    notes = list(quantized)
+    if whisper_words:
+        first_word = min(w["start"] for w in whisper_words)
+        kept = [n for n in notes if end_sec(n) > first_word - 0.35]
+        stats["intro_dropped"] = len(notes) - len(kept)
+        notes = kept
+    onsets = []
+    if whisper_words:
+        for w in whisper_words:
+            chars = max(1, len(w["word"].strip()))
+            step = (w["end"] - w["start"]) / chars
+            onsets.extend(w["start"] + step * k for k in range(chars))
+    def has_onset(n):
+        return any(start_sec(n) - 0.12 <= t < end_sec(n) + 0.05 for t in onsets)
+    cleaned = []
+    for i, n in enumerate(notes):
+        if n["end_units"] - n["start_units"] <= 1 and not has_onset(n):
+            prev_n = notes[i - 1] if i > 0 else None
+            next_n = notes[i + 1] if i + 1 < len(notes) else None
+            far_prev = prev_n is None or abs(n["midi"] - prev_n["midi"]) > 4 \
+                or prev_n["end_units"] < n["start_units"]
+            far_next = next_n is None or abs(n["midi"] - next_n["midi"]) > 4 \
+                or next_n["start_units"] > n["end_units"]
+            if far_prev and far_next:
+                stats["fragment_dropped"] += 1
+                continue
+        cleaned.append(n)
+    return cleaned, stats
+
+
 def duration_token(symbol: str, beats: float) -> str:
     """Render one note/rest of the given length in beats as 簡譜 text."""
     whole = int(beats)
@@ -536,9 +582,25 @@ def render_jianpu_svg(measures: list[str], title: str, tonic_name: str,
     ties are drawn as arcs. This is the layout readers of 簡譜 expect,
     unlike the plain-text token form kept for editing.
     """
-    width, margin, per_line, top = 980, 50, 4, 170
+    width, margin, top = 1240, 50, 170
     line_h = 152 if lyrics else 118
-    lines = max(1, (len(measures) + per_line - 1) // per_line)
+    # Pack measures into lines by density: dense sixteenth-note measures
+    # get more room instead of crowding glyphs into a fixed 4-per-line grid.
+    avail = width - 2 * margin
+    def measure_need(m: str) -> float:
+        toks = m.split()
+        return max(210.0, 34.0 * len(toks) + 34.0)
+    packed: list[list[int]] = []
+    cur: list[int] = []
+    cur_w = 0.0
+    for idx_m, m in enumerate(measures):
+        need = measure_need(m)
+        if cur and cur_w + need > avail:
+            packed.append(cur); cur, cur_w = [], 0.0
+        cur.append(idx_m); cur_w += need
+    if cur:
+        packed.append(cur)
+    lines = max(1, len(packed))
     height = top + lines * line_h + 40
     out = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
@@ -556,14 +618,15 @@ def render_jianpu_svg(measures: list[str], title: str, tonic_name: str,
         f'<text class="sub" x="{margin}" y="154">1 = {html.escape(tonic_name)}'
         f'　{beats_per_measure}/4</text>',
     ]
-    slot_w = (width - 2 * margin) / per_line
-    for li in range(lines):
+    for li, line_measures in enumerate(packed):
         y = top + li * line_h + 44
-        for mi in range(per_line):
-            idx = li * per_line + mi
-            if idx >= len(measures):
-                break
-            x0 = margin + mi * slot_w
+        needs = [measure_need(measures[i]) for i in line_measures]
+        scale = avail / max(sum(needs), 1.0)
+        x_cursor = float(margin)
+        for idx, need in zip(line_measures, needs):
+            slot_w = need * scale
+            x0 = x_cursor
+            x_cursor += slot_w
             toks = [_parse_score_token(t) for t in measures[idx].split()]
             weights = [1.0 if t["kind"] != "note" or t["beams"] == 0 else 0.62
                        for t in toks]
@@ -1118,6 +1181,13 @@ def main() -> int:
     syllable_splits = 0
     if args.whisper_json:
         whisper = json.loads(args.whisper_json.read_text(encoding="utf-8"))
+    quantized, clean_stats = clean_quantized(
+        quantized, whisper.get("words", []) if whisper else None,
+        bpm, first_beat, shift, args.subdivision)
+    if clean_stats["intro_dropped"] or clean_stats["fragment_dropped"]:
+        print(f"碎音清理：開頭雜音 {clean_stats['intro_dropped']} 個、"
+              f"孤立碎音 {clean_stats['fragment_dropped']} 個")
+    if whisper:
         quantized, syllable_splits = split_notes_by_syllables(
             quantized, whisper.get("words", []), bpm, first_beat, shift,
             args.subdivision)
@@ -1223,6 +1293,7 @@ def main() -> int:
         "tempo_bpm": round(bpm, 2),
         "tempo_correction": tempo_correction,
         "syllable_splits": syllable_splits,
+        "cleaning": clean_stats,
         "lyrics": lyric_stats,
         "first_beat_seconds": round(first_beat, 3),
         "downbeat_seconds": round(downbeat, 3),
