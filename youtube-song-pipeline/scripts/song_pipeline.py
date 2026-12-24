@@ -141,8 +141,8 @@ def parse_args() -> argparse.Namespace:
                              "(jianpu mode; needs faster-whisper)")
     parser.add_argument("--whisper-model", default="small")
     parser.add_argument("--language", default="zh")
-    parser.add_argument("--subdivision", type=int, default=2, choices=(1, 2, 4),
-                        help="Rhythm grid per beat for jianpu mode (default: 2 = eighth notes)")
+    parser.add_argument("--subdivision", type=int, default=None, choices=(1, 2, 4),
+                        help="Rhythm grid per beat for jianpu mode (default: 4 with lyrics/Whisper, else 2)")
     parser.add_argument("--python", default=sys.executable, help="Python executable for helper scripts")
     return parser.parse_args()
 
@@ -317,9 +317,9 @@ def main() -> int:
             str(jianpu_dir),
             "--beats-per-measure",
             str(args.beats_per_measure),
-            "--subdivision",
-            str(args.subdivision),
         ]
+        if args.subdivision:
+            cmd.extend(["--subdivision", str(args.subdivision)])
         if manifest["title"]:
             cmd.extend(["--title", str(manifest["title"])])
         if args.key:
