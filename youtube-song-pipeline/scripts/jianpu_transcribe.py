@@ -389,7 +389,9 @@ def quantize_notes(notes: list[dict], bpm: float, first_beat: float,
     # merge adjacent same-pitch notes with no gap
     merged: list[dict] = []
     for note in quantized:
-        if merged and merged[-1]["midi"] == note["midi"] and merged[-1]["end_units"] == note["start_units"]:
+        if (merged and merged[-1]["midi"] == note["midi"]
+                and merged[-1]["end_units"] == note["start_units"]
+                and not merged[-1].get("triplet") and not note.get("triplet")):
             merged[-1]["end_units"] = note["end_units"]
         else:
             merged.append(note)
@@ -493,7 +495,8 @@ def render_jianpu(quantized: list[dict], subdivision: int, beats_per_measure: in
     timeline: dict[int, tuple[str, int]] = {}
     for note in quantized:
         symbol = note_symbol(note["midi"], tonic_root, tonic_ref)
-        timeline[note["start_units"]] = (symbol, note["end_units"] - note["start_units"])
+        timeline[note["start_units"]] = (symbol, note["end_units"] - note["start_units"],
+                                          bool(note.get("triplet")))
     measures: list[str] = []
     unit = start_measure_unit
     while unit < last_unit:
@@ -509,18 +512,144 @@ def render_jianpu(quantized: list[dict], subdivision: int, beats_per_measure: in
                 tokens.append(duration_token("0", (rest_end - cursor) / subdivision))
                 cursor = rest_end
             else:
-                symbol, length = entry
+                symbol, length, is_triplet = entry
                 piece = min(length, measure_end - cursor)
                 token = duration_token(symbol, piece / subdivision)
+                if is_triplet:
+                    token = token.split(" ")[0] + "^3" + (" " + " ".join(token.split(" ")[1:]) if " " in token else "")
                 if piece < length:
                     token += "~"  # tied into next measure
                 tokens.append(token)
                 if piece < length:
-                    timeline[measure_end] = (symbol, length - piece)
+                    timeline[measure_end] = (symbol, length - piece, False)
                 cursor += piece
         measures.append(" ".join(tokens))
         unit = measure_end
     return measures
+
+
+def detect_triplets(notes: list[dict], bpm: float, first_beat: float) -> int:
+    """Flag eighth-note triplets: three onsets evenly filling one beat.
+
+    Conservative: onsets must land near 0, 1/3, 2/3 of the same beat
+    (within 0.09 beat) with no fourth onset in that beat. Flagged notes
+    keep their grid position; the renderer draws the triplet bracket.
+    """
+    beat = 60.0 / bpm
+    by_beat: dict[int, list[dict]] = {}
+    for n in notes:
+        pos = (n["start"] - first_beat) / beat
+        by_beat.setdefault(int(math.floor(pos + 0.09)), []).append((pos, n))
+    groups = 0
+    for beat_idx, items in by_beat.items():
+        if len(items) != 3:
+            continue
+        fracs = sorted(p - beat_idx for p, _ in items)
+        if all(abs(f - t) <= 0.09 for f, t in zip(fracs, (0.0, 1/3, 2/3))):
+            for _, n in items:
+                n["triplet"] = True
+            groups += 1
+    return groups
+
+
+def detect_repeats(measures: list[str]) -> dict[int, str]:
+    """Find later exact repeats of a >=2-measure block.
+
+    Returns {measure_index: label} for the first measure of each repeat,
+    e.g. "↻ 與第 5 小節起相同". Annotation only: the score itself is
+    not rewritten with repeat barlines, so nothing is silently dropped.
+    """
+    norm = [" ".join(m.split()) for m in measures]
+    labels: dict[int, str] = {}
+    covered: set[int] = set()
+    n = len(norm)
+    for length in range(min(8, n // 2), 1, -1):
+        seen: dict[tuple, int] = {}
+        for i in range(n - length + 1):
+            key = tuple(norm[i:i + length])
+            if all(not k or set(k.split()) <= {"0", "-", "0_", "0__"} for k in key):
+                continue
+            if key in seen and i >= seen[key] + length and i not in covered:
+                labels[i] = f"↻ 與第 {seen[key] + 1} 小節起相同（{length} 小節）"
+                covered.update(range(i, i + length))
+            elif key not in seen:
+                seen[key] = i
+    return labels
+
+
+def write_pdf_from_png(png_path: Path, pdf_path: Path, ffmpeg: str) -> bool:
+    """Printable A4 PDF: slice the score PNG into pages and embed as JPEG.
+
+    Pure-stdlib PDF writer (no extra dependencies); ffmpeg does the
+    cropping/encoding. Returns False when conversion fails.
+    """
+    import struct as _struct
+    import tempfile
+    data = png_path.read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        return False
+    img_w, img_h = _struct.unpack(">II", data[16:24])
+    page_w, page_h, margin = 595.0, 842.0, 36.0
+    draw_w = page_w - 2 * margin
+    scale = draw_w / img_w
+    slice_h = int((page_h - 2 * margin) / scale)
+    pages = []
+    with tempfile.TemporaryDirectory() as tmp:
+        y = 0
+        while y < img_h:
+            h = min(slice_h, img_h - y)
+            jpg = Path(tmp) / f"page{len(pages)}.jpg"
+            r = subprocess.run(
+                [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                 "-i", str(png_path), "-vf", f"crop={img_w}:{h}:0:{y}",
+                 "-q:v", "3", str(jpg)], capture_output=True)
+            if r.returncode != 0 or not jpg.exists():
+                return False
+            pages.append((jpg.read_bytes(), h))
+            y += h
+    objects: list[bytes] = []
+    def add(obj: bytes) -> int:
+        objects.append(obj)
+        return len(objects)
+    page_ids = []
+    content_ids = []
+    image_ids = []
+    for jpg_bytes, h in pages:
+        draw_h = h * scale
+        img_id = add(b"<< /Type /XObject /Subtype /Image /Width " + str(img_w).encode()
+                     + b" /Height " + str(h).encode()
+                     + b" /ColorSpace /DeviceRGB /BitsPerComponent 8"
+                     + b" /Filter /DCTDecode /Length " + str(len(jpg_bytes)).encode()
+                     + b" >>\nstream\n" + jpg_bytes + b"\nendstream")
+        content = (f"q {draw_w:.1f} 0 0 {draw_h:.1f} {margin} "
+                   f"{page_h - margin - draw_h:.1f} cm /Im{img_id} Do Q").encode()
+        content_id = add(b"<< /Length " + str(len(content)).encode()
+                         + b" >>\nstream\n" + content + b"\nendstream")
+        image_ids.append(img_id); content_ids.append(content_id)
+    pages_id_placeholder = len(objects) + len(pages) + 1
+    for img_id, content_id in zip(image_ids, content_ids):
+        page_ids.append(add(
+            f"<< /Type /Page /Parent {pages_id_placeholder} 0 R "
+            f"/MediaBox [0 0 {page_w:.0f} {page_h:.0f}] "
+            f"/Resources << /XObject << /Im{img_id} {img_id} 0 R >> >> "
+            f"/Contents {content_id} 0 R >>".encode()))
+    kids = " ".join(f"{pid} 0 R" for pid in page_ids)
+    pages_id = add(f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>".encode())
+    catalog_id = add(f"<< /Type /Catalog /Pages {pages_id} 0 R >>".encode())
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, obj in enumerate(objects, start=1):
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n".encode() + obj + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n".encode()
+    out += b"0000000000 65535 f \n"
+    for off in offsets:
+        out += f"{off:010d} 00000 n \n".encode()
+    out += (f"trailer\n<< /Size {len(objects) + 1} /Root {catalog_id} 0 R >>\n"
+            f"startxref\n{xref}\n%%EOF\n").encode()
+    pdf_path.write_bytes(bytes(out))
+    return True
 
 
 def write_midi(path: Path, quantized: list[dict], subdivision: int, bpm: float) -> None:
@@ -559,22 +688,26 @@ def _parse_score_token(tok: str) -> dict:
     """Parse one text-notation token for the SVG renderer."""
     tie = tok.endswith("~")
     tok = tok.rstrip("~")
+    triplet = tok.endswith("^3")
+    tok = tok.removesuffix("^3")
     if tok == "-":
-        return {"kind": "dash", "tie": tie, "dur": 1.0, "beams": 0}
+        return {"kind": "dash", "tie": tie, "dur": 1.0, "beams": 0, "triplet": False}
     m = re.match(r"^(#|b)?([0-7])([',]*)(_{0,2})(\.?)$", tok)
     if not m:
-        return {"kind": "raw", "text": tok, "tie": tie, "dur": 1.0, "beams": 0}
+        return {"kind": "raw", "text": tok, "tie": tie, "dur": 1.0, "beams": 0, "triplet": triplet}
     acc, deg, octv, under, dot = m.groups()
     dur = {0: 1.0, 1: 0.5, 2: 0.25}[len(under)] * (1.5 if dot else 1)
     return {"kind": "note", "acc": acc or "", "deg": deg,
             "octave": octv.count("'") - octv.count(","),
-            "beams": len(under), "dotted": bool(dot), "tie": tie, "dur": dur}
+            "beams": len(under), "dotted": bool(dot), "tie": tie, "dur": dur,
+            "triplet": triplet}
 
 
 def render_jianpu_svg(measures: list[str], title: str, tonic_name: str,
                       beats_per_measure: int, bpm: float,
                       subtitle: str = "AI 扒譜草稿",
-                      lyrics: dict | None = None) -> str:
+                      lyrics: dict | None = None,
+                      repeats: dict | None = None) -> str:
     """Render standard numbered notation as SVG.
 
     Eighth notes carry one underline, sixteenths two, grouped by beat;
@@ -619,6 +752,7 @@ def render_jianpu_svg(measures: list[str], title: str, tonic_name: str,
         f'　{beats_per_measure}/4</text>',
     ]
     for li, line_measures in enumerate(packed):
+        line_notes = []  # (x, kind, dur, triplet) for slurs/brackets
         y = top + li * line_h + 44
         needs = [measure_need(measures[i]) for i in line_measures]
         scale = avail / max(sum(needs), 1.0)
@@ -691,9 +825,49 @@ def render_jianpu_svg(measures: list[str], title: str, tonic_name: str,
                     out.append(f'<path d="M {x - 2:.1f} {y - 40} '
                                f'Q {x + 22:.1f} {y - 54} {x + 46:.1f} {y - 40}" '
                                f'fill="none" stroke="#111" stroke-width="1.8"/>')
+            if repeats and idx in repeats:
+                out.append(f'<text class="small" x="{x0 + 4:.1f}" y="{y - 78}" '
+                           f'fill="#555">{html.escape(repeats[idx])}</text>')
+            for t, x in zip(toks, xs):
+                line_notes.append((x, t))
             bx = x0 + slot_w - 6
             out.append(f'<line x1="{bx:.1f}" y1="{y - 34}" x2="{bx:.1f}" '
                        f'y2="{y + 22}" stroke="#111" stroke-width="1.6"/>')
+        # phrase slurs: arcs over note runs separated by rests >= 1 beat
+        run = []
+        def flush(run):
+            notes_run = [(x, t) for x, t in run
+                         if t["kind"] == "note" and t["deg"] != "0"]
+            for start in range(0, len(notes_run), 10):
+                chunk = notes_run[start:start + 10]
+                if len(chunk) >= 3:
+                    x1, x2 = chunk[0][0], chunk[-1][0]
+                    if x2 - x1 > 40:
+                        lift = min(26.0, 12.0 + (x2 - x1) / 28.0)
+                        out.append(f'<path d="M {x1:.1f} {y - 44} '
+                                   f'Q {(x1 + x2) / 2:.1f} {y - 44 - lift:.1f} {x2:.1f} {y - 44}" '
+                                   f'fill="none" stroke="#111" stroke-width="1.6"/>')
+        rest_gap = 0.0
+        for x, t in line_notes:
+            if t["kind"] == "note" and t["deg"] == "0":
+                rest_gap += t["dur"]
+                if rest_gap >= 1.0:
+                    flush(run); run = []; rest_gap = 0.0
+                continue
+            if t["kind"] == "note":
+                rest_gap = 0.0
+            run.append((x, t))
+        flush(run)
+        # triplet brackets: consecutive triplet-flagged notes in groups of 3
+        trip = [(x, t) for x, t in line_notes if t.get("triplet")]
+        for g in range(0, len(trip) - 2, 3):
+            grp = trip[g:g + 3]
+            x1, x2 = grp[0][0] - 12, grp[-1][0] + 12
+            out.append(f'<path d="M {x1:.1f} {y - 40} L {x1:.1f} {y - 48} '
+                       f'L {x2:.1f} {y - 48} L {x2:.1f} {y - 40}" fill="none" '
+                       f'stroke="#111" stroke-width="1.4"/>')
+            out.append(f'<text class="small" x="{(x1 + x2) / 2:.1f}" y="{y - 52}" '
+                       f'text-anchor="middle">3</text>')
     out.append("</svg>")
     return "\n".join(out) + "\n"
 
@@ -1117,6 +1291,7 @@ def main() -> int:
         "jianpu_md": args.output_dir / f"{stem}_jianpu.md",
         "jianpu_svg": args.output_dir / f"{stem}_jianpu.svg",
         "jianpu_png": args.output_dir / f"{stem}_jianpu.png",
+        "jianpu_pdf": args.output_dir / f"{stem}_jianpu.pdf",
         "notes_json": args.output_dir / f"{stem}_notes.json",
         "midi": args.output_dir / f"{stem}_melody.mid",
     }
@@ -1170,6 +1345,7 @@ def main() -> int:
     first_beat = refine_beat_phase(notes, bpm, first_beat, args.subdivision)
     downbeat = estimate_downbeat(analysis_audio, analysis_sr, bpm, first_beat,
                                  args.beats_per_measure, hop)
+    triplet_groups = detect_triplets(notes, bpm, first_beat)
     quantized = quantize_notes(notes, bpm, first_beat, args.subdivision)
     # Rebase so the first note starts the score: absolute downbeat position
     # is unreliable for excerpts, and a long leading rest only hurts reading.
@@ -1268,9 +1444,11 @@ def main() -> int:
         lyric_map, lyric_stats = align_lyrics_timed(
             measures, heard_text, whisper.get("words", []), note_times)
         lyric_stats["method"] = "whisper-only (no lyric text found)"
+    repeats = detect_repeats(measures)
     outputs["jianpu_svg"].write_text(
         render_jianpu_svg(measures, title, NOTE_NAMES[tonic_root],
-                          args.beats_per_measure, bpm, lyrics=lyric_map),
+                          args.beats_per_measure, bpm, lyrics=lyric_map,
+                          repeats=repeats),
         encoding="utf-8")
     # PNG is a convenience copy for sharing/printing; SVG is the source.
     ffmpeg = shutil.which("ffmpeg")
@@ -1281,6 +1459,11 @@ def main() -> int:
                        check=False, capture_output=True)
     if not outputs["jianpu_png"].exists():
         del outputs["jianpu_png"]
+    if ffmpeg and "jianpu_png" in outputs:
+        if not write_pdf_from_png(outputs["jianpu_png"], outputs["jianpu_pdf"], ffmpeg):
+            outputs.pop("jianpu_pdf", None)
+    else:
+        outputs.pop("jianpu_pdf", None)
     write_midi(outputs["midi"], quantized, args.subdivision, bpm)
     manifest = {
         "title": title,
@@ -1294,6 +1477,8 @@ def main() -> int:
         "tempo_correction": tempo_correction,
         "syllable_splits": syllable_splits,
         "cleaning": clean_stats,
+        "triplet_groups": triplet_groups,
+        "repeats": {str(k + 1): v for k, v in repeats.items()},
         "lyrics": lyric_stats,
         "first_beat_seconds": round(first_beat, 3),
         "downbeat_seconds": round(downbeat, 3),
@@ -1326,6 +1511,12 @@ def main() -> int:
     print(f"簡譜圖：{outputs['jianpu_svg']}")
     if "jianpu_png" in outputs:
         print(f"簡譜 PNG：{outputs['jianpu_png']}")
+    if "jianpu_pdf" in outputs:
+        print(f"簡譜 PDF：{outputs['jianpu_pdf']}")
+    if triplet_groups:
+        print(f"三連音：偵測到 {triplet_groups} 組")
+    if repeats:
+        print("重複段落：" + "；".join(f"第{k + 1}小節{v}" for k, v in repeats.items()))
     print(f"MIDI：{outputs['midi']}")
     print(f"Notes JSON：{outputs['notes_json']}")
     return 0

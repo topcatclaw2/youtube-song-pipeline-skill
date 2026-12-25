@@ -193,6 +193,7 @@ def main() -> int:
         "jianpu_md": None,
         "jianpu_svg": None,
         "jianpu_png": None,
+        "jianpu_pdf": None,
         "jianpu_midi": None,
         "jianpu_notes_json": None,
         "key": None,
@@ -350,6 +351,7 @@ def main() -> int:
     manifest["jianpu_md"] = outputs.get("jianpu_md")
     manifest["jianpu_svg"] = outputs.get("jianpu_svg")
     manifest["jianpu_png"] = outputs.get("jianpu_png")
+    manifest["jianpu_pdf"] = outputs.get("jianpu_pdf")
     manifest["jianpu_midi"] = outputs.get("midi")
     manifest["jianpu_notes_json"] = outputs.get("notes_json")
     manifest["key"] = notes_manifest.get("key")
