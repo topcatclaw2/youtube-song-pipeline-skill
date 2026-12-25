@@ -696,10 +696,13 @@ def _parse_score_token(tok: str) -> dict:
     tok = tok.removesuffix("^3")
     if tok == "-":
         return {"kind": "dash", "tie": tie, "dur": 1.0, "beams": 0, "triplet": False}
-    m = re.match(r"^(#|b)?([0-7])([',]*)(_{0,2})(\.?)$", tok)
+    # duration_token writes dotted eighths as "5._" (dot before underline)
+    # and dotted quarters as "5."; accept the dot on either side.
+    m = re.match(r"^(#|b)?([0-7])([',]*)(\.?)(_{0,2})(\.?)$", tok)
     if not m:
         return {"kind": "raw", "text": tok, "tie": tie, "dur": 1.0, "beams": 0, "triplet": triplet}
-    acc, deg, octv, under, dot = m.groups()
+    acc, deg, octv, dot_before, under, dot_after = m.groups()
+    dot = dot_before or dot_after
     dur = {0: 1.0, 1: 0.5, 2: 0.25}[len(under)] * (1.5 if dot else 1)
     return {"kind": "note", "acc": acc or "", "deg": deg,
             "octave": octv.count("'") - octv.count(","),
@@ -1488,6 +1491,10 @@ def main() -> int:
         "triplet_groups": triplet_groups,
         "repeats": {str(k + 1): v for k, v in repeats.items()},
         "lyrics": lyric_stats,
+        # {"measure,token": char} so editors can rebuild the lyric layer
+        # without re-running alignment.
+        "lyric_map": ({f"{mi},{ti}": ch for (mi, ti), ch in lyric_map.items()}
+                      if lyric_map else {}),
         "first_beat_seconds": round(first_beat, 3),
         "downbeat_seconds": round(downbeat, 3),
         "beats_per_measure": args.beats_per_measure,
