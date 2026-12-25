@@ -400,7 +400,7 @@ def quantize_notes(notes: list[dict], bpm: float, first_beat: float,
 
 def clean_quantized(quantized: list[dict], whisper_words: list[dict] | None,
                     bpm: float, first_beat: float, shift: int,
-                    subdivision: int) -> tuple[list[dict], dict]:
+                    subdivision: int, jump: int = 7) -> tuple[list[dict], dict]:
     """Drop likely transcription fragments from quantized notes.
 
     Two conservative rules, both reported in the returned stats:
@@ -433,11 +433,15 @@ def clean_quantized(quantized: list[dict], whisper_words: list[dict] | None,
         if n["end_units"] - n["start_units"] <= 1 and not has_onset(n):
             prev_n = notes[i - 1] if i > 0 else None
             next_n = notes[i + 1] if i + 1 < len(notes) else None
-            far_prev = prev_n is None or abs(n["midi"] - prev_n["midi"]) > 4 \
-                or prev_n["end_units"] < n["start_units"]
-            far_next = next_n is None or abs(n["midi"] - next_n["midi"]) > 4 \
-                or next_n["start_units"] > n["end_units"]
-            if far_prev and far_next:
+            # Loose rule: a fragment must BOTH jump far in pitch from
+            # both neighbours AND sit isolated by a rest gap on at
+            # least one side. Near-pitch ornaments after a breath are
+            # kept; only true pitch glitches are dropped.
+            jump_prev = prev_n is None or abs(n["midi"] - prev_n["midi"]) > jump
+            jump_next = next_n is None or abs(n["midi"] - next_n["midi"]) > jump
+            gap_prev = prev_n is None or prev_n["end_units"] < n["start_units"]
+            gap_next = next_n is None or next_n["start_units"] > n["end_units"]
+            if jump_prev and jump_next and (gap_prev or gap_next):
                 stats["fragment_dropped"] += 1
                 continue
         cleaned.append(n)
@@ -1276,6 +1280,10 @@ def main() -> int:
     parser.add_argument("--lyrics", type=Path,
                         help="Lyrics text file; characters are aligned to notes "
                              "and printed under them in the score image")
+    parser.add_argument("--clean-jump", type=int, default=7,
+                        help="Fragment cleaning: drop isolated one-grid notes jumping "
+                             "more than this many semitones from both neighbours "
+                             "(default 7; larger = looser, keeps more ornaments)")
     parser.add_argument("--force", action="store_true", help="Overwrite existing outputs")
     args = parser.parse_args()
     if args.subdivision is None:
@@ -1359,7 +1367,7 @@ def main() -> int:
         whisper = json.loads(args.whisper_json.read_text(encoding="utf-8"))
     quantized, clean_stats = clean_quantized(
         quantized, whisper.get("words", []) if whisper else None,
-        bpm, first_beat, shift, args.subdivision)
+        bpm, first_beat, shift, args.subdivision, jump=args.clean_jump)
     if clean_stats["intro_dropped"] or clean_stats["fragment_dropped"]:
         print(f"碎音清理：開頭雜音 {clean_stats['intro_dropped']} 個、"
               f"孤立碎音 {clean_stats['fragment_dropped']} 個")
