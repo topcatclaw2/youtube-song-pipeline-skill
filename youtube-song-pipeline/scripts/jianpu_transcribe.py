@@ -151,6 +151,25 @@ def clean_track(midi: np.ndarray) -> np.ndarray:
     return out
 
 
+def estimate_pitch_offset(midi: np.ndarray, conf: np.ndarray) -> float:
+    """Global tuning offset in semitones (e.g. old recordings a fraction
+    of a semitone flat). Peak of the confidence-weighted fractional-part
+    histogram of voiced frames; benchmark 2026-12-28: Teresa Teng track
+    sits -0.31 semitones, causing 26/193 notes to round a semitone low.
+    """
+    voiced = ~np.isnan(midi)
+    if voiced.sum() < 50:
+        return 0.0
+    frac = midi[voiced] - np.round(midi[voiced])
+    hist, edges = np.histogram(frac, bins=50, range=(-0.5, 0.5),
+                               weights=conf[voiced])
+    kernel = np.array([1.0, 2.0, 3.0, 2.0, 1.0])
+    smooth = np.convolve(np.concatenate([hist[-2:], hist, hist[:2]]),
+                         kernel, "valid")
+    peak = int(np.argmax(smooth))
+    return float((edges[peak] + edges[peak + 1]) / 2)
+
+
 def segment_notes(times: np.ndarray, midi: np.ndarray, hop_sec: float,
                   min_note_sec: float) -> list[dict]:
     """Group frames into notes of constant rounded pitch."""
@@ -344,13 +363,54 @@ def chroma_histogram(x: np.ndarray, sr: int, hop: int = 1024, frame_len: int = 4
     return chroma
 
 
-def estimate_key(chroma: np.ndarray, melody_hist: np.ndarray) -> list[dict]:
+def bass_chroma_histogram(x: np.ndarray, sr: int) -> np.ndarray:
+    """Pitch-class histogram of the low band (40-250 Hz): bass roots anchor the tonic."""
+    frame_len, hop = 8192, 2048
+    window = np.hanning(frame_len)
+    freqs = np.fft.rfftfreq(frame_len, 1.0 / sr)
+    valid = (freqs >= 40) & (freqs <= 250)
+    pitch_classes = np.round(69 + 12 * np.log2(np.maximum(freqs[valid], 1) / 440.0)).astype(int) % 12
+    chroma = np.zeros(12)
+    for start in range(0, max(1, len(x) - frame_len), hop):
+        mag = np.abs(np.fft.rfft(x[start:start + frame_len] * window))[valid]
+        np.add.at(chroma, pitch_classes, mag)
+    return chroma
+
+
+def phrase_final_hist(notes: list[dict]) -> np.ndarray:
+    """Pitch classes of phrase-final notes (gap > 0.5 s after, plus the last note).
+
+    Phrases usually resolve onto the tonic/dominant; this counters the
+    Krumhansl profile's tendency to pick the dominant key on pentatonic
+    melodies (benchmark: Teresa Teng, true Db detected as G#).
+    """
+    hist = np.zeros(12)
+    for i, note in enumerate(notes):
+        gap = (notes[i + 1]["start"] - note["end"]) if i + 1 < len(notes) else 9.0
+        if gap > 0.5:
+            hist[note["midi"] % 12] += 1.0 + (note["end"] - note["start"])
+    if notes:
+        hist[notes[-1]["midi"] % 12] += 3.0
+    return hist
+
+
+def estimate_key(chroma: np.ndarray, melody_hist: np.ndarray,
+                 bass_chroma: np.ndarray | None = None,
+                 final_hist: np.ndarray | None = None) -> list[dict]:
     combined = chroma / (chroma.sum() + 1e-12) + 1.5 * melody_hist / (melody_hist.sum() + 1e-12)
+    if bass_chroma is not None and bass_chroma.sum() > 0:
+        combined = combined + bass_chroma / bass_chroma.sum()
+    final_norm = None
+    if final_hist is not None and final_hist.sum() > 0:
+        final_norm = final_hist / final_hist.sum()
+        combined = combined + final_norm
     candidates = []
     for root in range(12):
         for mode, profile in (("major", MAJOR_PROFILE), ("minor", MINOR_PROFILE)):
             rotated = np.roll(profile, root)
             score = float(np.corrcoef(combined, rotated)[0, 1])
+            if final_norm is not None:
+                score += (0.8 if mode == "major" else 0.3) * float(final_norm[root])
             candidates.append({"root": root, "mode": mode, "score": round(score, 3),
                                "name": NOTE_NAMES[root] + ("m" if mode == "minor" else "")})
     return sorted(candidates, key=lambda c: -c["score"])
@@ -445,7 +505,45 @@ def clean_quantized(quantized: list[dict], whisper_words: list[dict] | None,
                 stats["fragment_dropped"] += 1
                 continue
         cleaned.append(n)
-    return cleaned, stats
+    # Ornament absorption (benchmark 2026-12-28): most extra notes are
+    # one-grid-unit pitch wobbles next to a longer note, carrying no
+    # syllable. Absorb them into the adjacent longer neighbour when the
+    # pitch is within 2 semitones (or sandwiched between same-pitch
+    # notes); syllable-carrying notes are never absorbed.
+    def has_onset_wide(n):
+        return any(start_sec(n) - 0.25 <= t < end_sec(n) + 0.15 for t in onsets)
+    merged_notes: list[dict] = []
+    stats["ornament_merged"] = 0
+    for i, n in enumerate(cleaned):
+        short = n["end_units"] - n["start_units"] <= 1
+        if short and not has_onset_wide(n) and merged_notes:
+            prev_n = merged_notes[-1]
+            next_n = cleaned[i + 1] if i + 1 < len(cleaned) else None
+            adjacent_prev = prev_n["end_units"] == n["start_units"]
+            near_prev = abs(n["midi"] - prev_n["midi"]) <= 2
+            sandwich = (next_n is not None and adjacent_prev
+                        and next_n["start_units"] == n["end_units"]
+                        and next_n["midi"] == prev_n["midi"])
+            if adjacent_prev and (near_prev or sandwich):
+                prev_n["end_units"] = n["end_units"]
+                stats["ornament_merged"] += 1
+                continue
+        merged_notes.append(n)
+    # Second pass: short wobble right before a longer near-pitch note
+    # (e.g. approach note) is absorbed forward.
+    final_notes: list[dict] = []
+    for i, n in enumerate(merged_notes):
+        short = n["end_units"] - n["start_units"] <= 1
+        next_n = merged_notes[i + 1] if i + 1 < len(merged_notes) else None
+        if (short and not has_onset_wide(n) and next_n is not None
+                and next_n["start_units"] == n["end_units"]
+                and next_n["end_units"] - next_n["start_units"] >= 2
+                and abs(n["midi"] - next_n["midi"]) <= 2):
+            next_n["start_units"] = n["start_units"]
+            stats["ornament_merged"] += 1
+            continue
+        final_notes.append(n)
+    return final_notes, stats
 
 
 def duration_token(symbol: str, beats: float) -> str:
@@ -1314,6 +1412,11 @@ def main() -> int:
     hop = 512
     times, midi, conf = yin_track(vocals, sr, args.fmin, args.fmax, hop=hop)
     midi = clean_track(midi)
+    pitch_offset = estimate_pitch_offset(midi, conf)
+    if abs(pitch_offset) >= 0.08:
+        midi = midi - pitch_offset
+    else:
+        pitch_offset = 0.0
     notes = segment_notes(times, midi, hop / sr, args.min_note_ms / 1000.0)
     if not notes:
         raise SystemExit("No melody notes detected; check the stem, pitch range, or volume.")
@@ -1342,7 +1445,9 @@ def main() -> int:
     melody_hist = np.zeros(12)
     for note in notes:
         melody_hist[note["midi"] % 12] += note["end"] - note["start"]
-    key_candidates = estimate_key(chroma_histogram(analysis_audio, analysis_sr), melody_hist)
+    key_candidates = estimate_key(chroma_histogram(analysis_audio, analysis_sr), melody_hist,
+                                  bass_chroma_histogram(analysis_audio, analysis_sr),
+                                  phrase_final_hist(notes))
     if args.key:
         root, mode = parse_key(args.key)
         key_source = "user"
@@ -1486,6 +1591,7 @@ def main() -> int:
         "key_candidates": key_candidates[:3],
         "tempo_bpm": round(bpm, 2),
         "tempo_correction": tempo_correction,
+        "pitch_offset_semitones": round(pitch_offset, 3),
         "syllable_splits": syllable_splits,
         "cleaning": clean_stats,
         "triplet_groups": triplet_groups,
