@@ -487,7 +487,7 @@ def clean_quantized(quantized: list[dict], whisper_words: list[dict] | None,
             step = (w["end"] - w["start"]) / chars
             onsets.extend(w["start"] + step * k for k in range(chars))
     def has_onset(n):
-        return any(start_sec(n) - 0.12 <= t < end_sec(n) + 0.05 for t in onsets)
+        return any(start_sec(n) - 0.25 <= t < end_sec(n) + 0.15 for t in onsets)
     cleaned = []
     for i, n in enumerate(notes):
         if n["end_units"] - n["start_units"] <= 1 and not has_onset(n):
@@ -543,7 +543,25 @@ def clean_quantized(quantized: list[dict], whisper_words: list[dict] | None,
             stats["ornament_merged"] += 1
             continue
         final_notes.append(n)
-    return final_notes, stats
+    # Passing-tone absorption: a one-grid note sitting between two
+    # adjacent neighbours with pitch between theirs is a slide/approach
+    # artefact, not a melody note (benchmark: extra -11, exact -2).
+    passing_notes: list[dict] = []
+    for i, n in enumerate(final_notes):
+        prev_n = passing_notes[-1] if passing_notes else None
+        next_n = final_notes[i + 1] if i + 1 < len(final_notes) else None
+        if (n["end_units"] - n["start_units"] <= 1 and prev_n is not None
+                and next_n is not None
+                and prev_n["end_units"] == n["start_units"]
+                and next_n["start_units"] == n["end_units"]
+                and min(prev_n["midi"], next_n["midi"]) <= n["midi"]
+                <= max(prev_n["midi"], next_n["midi"])
+                and 0 < abs(prev_n["midi"] - next_n["midi"]) <= 3):
+            prev_n["end_units"] = n["end_units"]
+            stats["ornament_merged"] += 1
+            continue
+        passing_notes.append(n)
+    return passing_notes, stats
 
 
 def duration_token(symbol: str, beats: float) -> str:
